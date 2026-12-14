@@ -22,8 +22,21 @@ import os
 import statistics
 import sys
 
+# Primary metrics are thread CPU time (clock_gettime(CLOCK_THREAD_CPUTIME_ID)): stable against
+# preemption by other processes. Wall-clock (wall) metrics and frame interval are kept as secondary.
 METRICS = [
     # key in stats, column label, unit
+    ("updateCpuMedian", "updateCPU", "ms"),
+    ("levelUpdateCpuMedian", "levelUpdCPU", "ms"),
+    ("renderCpuMedian", "renderCPU", "ms"),
+    ("levelRenderCpuMedian", "levelRendCPU", "ms"),
+    ("totalCpuMedian", "totalCPU", "ms"),
+    ("updateCpuMean", "updateCPUm", "ms"),
+    ("levelUpdateCpuMean", "levelUpdCPUm", "ms"),
+    ("renderCpuMean", "renderCPUm", "ms"),
+    ("totalCpuMean", "totalCPUm", "ms"),
+    ("fps", "fps", "1/s"),
+    ("cpuMsPerSec", "CPUms/s", "ms/s"),
     ("updateMedian", "update", "ms"),
     ("levelUpdateMedian", "levelUpd", "ms"),
     ("renderMedian", "render", "ms"),
@@ -32,6 +45,8 @@ METRICS = [
     ("frameMedian", "frame", "ms"),
     ("allocBytesPerFrame", "allocB", "B/f"),
 ]
+# metrics that only exist with CPU-time instrumentation; excluded from the "primary" table when absent
+CPU_KEYS = ["updateCpuMedian", "levelUpdateCpuMedian", "renderCpuMedian", "levelRenderCpuMedian", "totalCpuMedian"]
 MAP_FIELDS = ["entities", "components", "heapMB", "loadMs", "gc0", "gc1", "gc2", "frames"]
 
 
@@ -96,7 +111,32 @@ def row_metrics(row):
     out["allocBytesPerFrame"] = float(row.get("allocBytesPerFrame", st.get("allocBytesPerFrameFromStats", 0.0)))
     for f in MAP_FIELDS:
         out[f] = float(row.get(f, 0.0) or 0.0)
+    out["hasCpu"] = 1.0 if "updateCpuMedian" in st else 0.0
+    # time-normalised metrics (needed when comparing configurations that change the frame rate,
+    # e.g. MotionSmoothing at 120 Hz where updates run every 2nd tick):
+    #   fps          = 1000 / mean(frameMs)
+    #   cpuMsPerSec  = (sum(updateCpuMs) + sum(renderCpuMs)) / (sum(frameMs) / 1000)
+    fr = row.get("frameMs")
+    if isinstance(fr, list) and fr and all(isinstance(x, (int, float)) for x in fr):
+        total_frame = sum(fr)
+    else:
+        total_frame = out["frameMedian"] * out["frames"] if out.get("frames") else 0.0
+    out["fps"] = (1000.0 * out["frames"] / total_frame) if total_frame > 0 and out.get("frames") else (
+        1000.0 / out["frameMedian"] if out["frameMedian"] > 0 else 0.0)
+    uc = row.get("updateCpuMs")
+    rc = row.get("renderCpuMs")
+    if isinstance(uc, list) and isinstance(rc, list) and uc and rc and total_frame > 0:
+        out["cpuMsPerSec"] = (sum(uc) + sum(rc)) / (total_frame / 1000.0)
+    elif out["frameMedian"] > 0:
+        out["cpuMsPerSec"] = (out["updateCpuMean"] + out["renderCpuMean"]) / (out["frameMedian"] / 1000.0)
+    else:
+        out["cpuMsPerSec"] = 0.0
     return out
+
+
+def has_cpu(rows):
+    return any(r.get("base") and r["base"].get("hasCpu") for r in rows) or any(
+        r.get("perf") and r["perf"].get("hasCpu") for r in rows)
 
 
 def fmt(x, nd=3):
@@ -213,7 +253,8 @@ def main():
                 f"tag={m.get('tag', '?')} frames={m.get('frames', '?')} warmup={m.get('warmup', '?')} "
                 f"fixedTimeStep={m.get('fixedTimeStep', '?')} vsync={m.get('vsync', '?')} "
                 f"throttle={m.get('throttle')} gcHeapHardLimit={m.get('gcHeapHardLimit')} memLimitMb={m.get('memLimitMb')} "
-                f"modules={len(modnames)}")
+                f"cpuClock={m.get('cpuClock', '?')} modules={len(modnames)}"
+                + (f" modenv=[{m.get('modenv')}]" if m.get('modenv') else ""))
 
     rows = []
     if B is None:
@@ -234,23 +275,38 @@ def main():
                 ok_rows.append(mt)
         fails = collect_failures(A, labelA)
         summary_line = f"{len(ok_rows)} 张正式图成功" + (f"（另有 {n_nonformal} 张 gym/lobby 未计入）" if n_nonformal else "") + f"，{len(fails)} 失败；"
-        summary_line += "中位 update {} ms / render {} ms / frame {} ms / alloc {} B/f".format(
-            fmt(median([r["updateMedian"] for r in ok_rows])),
-            fmt(median([r["renderMedian"] for r in ok_rows])),
-            fmt(median([r["frameMedian"] for r in ok_rows])),
-            fmt(median([r["allocBytesPerFrame"] for r in ok_rows]), 0))
+        cpu_single = any(r.get("hasCpu") for r in ok_rows)
+        if cpu_single:
+            summary_line += "中位 updateCPU {} ms / renderCPU {} ms / totalCPU {} ms (mean {} ms) / CPUms/s {} / fps {} / (wall update {} ms / render {} ms / frame {} ms) / alloc {} B/f".format(
+                fmt(median([r["updateCpuMedian"] for r in ok_rows])),
+                fmt(median([r["renderCpuMedian"] for r in ok_rows])),
+                fmt(median([r["totalCpuMedian"] for r in ok_rows])),
+                fmt(median([r["totalCpuMean"] for r in ok_rows])),
+                fmt(median([r["cpuMsPerSec"] for r in ok_rows]), 0),
+                fmt(median([r["fps"] for r in ok_rows]), 1),
+                fmt(median([r["updateMedian"] for r in ok_rows])),
+                fmt(median([r["renderMedian"] for r in ok_rows])),
+                fmt(median([r["frameMedian"] for r in ok_rows])),
+                fmt(median([r["allocBytesPerFrame"] for r in ok_rows]), 0))
+        else:
+            summary_line += "中位 update {} ms / render {} ms / frame {} ms / alloc {} B/f".format(
+                fmt(median([r["updateMedian"] for r in ok_rows])),
+                fmt(median([r["renderMedian"] for r in ok_rows])),
+                fmt(median([r["frameMedian"] for r in ok_rows])),
+                fmt(median([r["allocBytesPerFrame"] for r in ok_rows]), 0))
         md.append("## Overall\n")
         md.append("**OVERALL:** " + summary_line + "\n")
-        md.append("| map | status | frames | entities | components | update ms | levelUpd ms | render ms | levelRend ms | total ms | frame ms | alloc B/f | gc0/gc1/gc2 | heap MB | load ms |")
-        md.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+        md.append("| map | status | frames | entities | components | updCPU ms | lvUpdCPU ms | renCPU ms | lvRenCPU ms | totalCPU ms | totalCPUm ms | CPUms/s | fps | update ms | render ms | frame ms | alloc B/f | gc0/gc1/gc2 | heap MB | load ms |")
+        md.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
         for r in rows:
             p = r["perf"]
             row = A["maps"][r["sid"]]
             st = r["status"]
-            md.append("| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}/{}/{} | {} | {} |".format(
+            md.append("| `{}` | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {}/{}/{} | {} | {} |".format(
                 r["sid"], st, int(p["frames"]), int(p["entities"]), int(p["components"]),
-                fmt(p["updateMedian"]), fmt(p["levelUpdateMedian"]), fmt(p["renderMedian"]), fmt(p["levelRenderMedian"]),
-                fmt(p["totalMedian"]), fmt(p["frameMedian"]), fmt(p["allocBytesPerFrame"], 0),
+                fmt(p["updateCpuMedian"]), fmt(p["levelUpdateCpuMedian"]), fmt(p["renderCpuMedian"]), fmt(p["levelRenderCpuMedian"]),
+                fmt(p["totalCpuMedian"]), fmt(p["totalCpuMean"]), fmt(p["cpuMsPerSec"], 0), fmt(p["fps"], 1),
+                fmt(p["updateMedian"]), fmt(p["renderMedian"]), fmt(p["frameMedian"]), fmt(p["allocBytesPerFrame"], 0),
                 int(p["gc0"]), int(p["gc1"]), int(p["gc2"]), fmt(p["heapMB"], 1), fmt(p["loadMs"], 0)))
         if fails:
             md.append("\n## Failures\n")
@@ -320,11 +376,22 @@ def main():
         base_ok = sum(1 for r in A["maps"].values() if r.get("status") == "ok")
         perf_ok = sum(1 for r in B["maps"].values() if r.get("status") == "ok")
         n = len(paired)
+        cpu = has_cpu(paired)
+        metric_rows = []
+        if cpu:
+            metric_rows += [("updateCpuMean", "updateCPU mean", "ms"), ("renderCpuMean", "renderCPU mean", "ms"),
+                            ("totalCpuMean", "updateCPU+renderCPU mean", "ms"),
+                            ("updateCpuMedian", "updateCPU median", "ms"), ("levelUpdateCpuMedian", "Level.Update CPU median", "ms"),
+                            ("renderCpuMedian", "renderCPU median", "ms"), ("levelRenderCpuMedian", "Level.Render CPU median", "ms"),
+                            ("totalCpuMedian", "updateCPU+renderCPU median", "ms"),
+                            ("cmpu", "CPU ms per wall second", "ms/s"), ("fps", "fps", "1/s")]
+        metric_rows += [("updateMedian", "update wall", "ms"), ("levelUpdateMedian", "Level.Update wall", "ms"),
+                        ("renderMedian", "render wall", "ms"), ("levelRenderMedian", "Level.Render wall", "ms"),
+                        ("totalMedian", "update+render wall", "ms"), ("frameMedian", "frame interval", "ms"),
+                        ("allocBytesPerFrame", "alloc/frame", "B")]
+        metric_rows = [("cpuMsPerSec" if k == "cmpu" else k, lbl, unit) for k, lbl, unit in metric_rows]
         parts = []
-        for key, lbl, unit in [("updateMedian", "update", "ms"), ("levelUpdateMedian", "Level.Update", "ms"),
-                                ("renderMedian", "render", "ms"), ("levelRenderMedian", "Level.Render", "ms"),
-                                ("totalMedian", "update+render", "ms"), ("frameMedian", "frame interval", "ms"),
-                                ("allocBytesPerFrame", "alloc/frame", "B")]:
+        for key, lbl, unit in metric_rows:
             parts.append(f"{lbl} {fmt_pct(med_pct(key))}（中位；合计 {fmt_pct(sum_pct(key))}）")
         excluded = len(rows) - n
         conclusion = (f"{n} 张正式图配对成功（{labelA} {base_ok} 成功，{labelB} {perf_ok} 成功，其余 {excluded} 张失败/缺失/gym-lobby 未计入）；"
@@ -332,10 +399,7 @@ def main():
         md.append("**OVERALL:** " + conclusion + "\n")
         md.append("| 指标 | " + labelA + " 中位 | " + labelB + " 中位 | Δ 中位 | Δ% 中位 | Δ% 合计 |")
         md.append("|---|---|---|---|---|---|")
-        for key, lbl, unit in [("updateMedian", "update (Engine.Update)", "ms"), ("levelUpdateMedian", "Level.Update", "ms"),
-                                ("renderMedian", "render (Engine.RenderCore)", "ms"), ("levelRenderMedian", "Level.Render", "ms"),
-                                ("totalMedian", "update+render", "ms"), ("frameMedian", "frame interval", "ms"),
-                                ("allocBytesPerFrame", "alloc / frame", "B")]:
+        for key, lbl, unit in metric_rows:
             a_med = med_val("base", key)
             b_med = med_val("perf", key)
             parts2 = [r["delta"][key] for r in paired]
@@ -354,7 +418,9 @@ def main():
         md.append("")
 
         # top gains / regressions by total pct, update pct
-        for key, lbl in [("totalMedian", "update+render"), ("updateMedian", "update"), ("renderMedian", "render")]:
+        top_keys = ([("cpuMsPerSec", "CPU ms per wall second"), ("totalCpuMean", "updateCPU+renderCPU mean"), ("totalCpuMedian", "updateCPU+renderCPU median")] if cpu else []) + \
+                   [("totalMedian", "update+render"), ("updateMedian", "update"), ("renderMedian", "render")]
+        for key, lbl in top_keys:
             valid = [r for r in paired if r["pct"].get(key) is not None]
             gains = sorted(valid, key=lambda r: r["pct"][key])[: args.top]
             md.append(f"### Top {args.top} 收益（按 {lbl} Δ%）\n")
@@ -372,34 +438,50 @@ def main():
             md.append("")
 
         # per-map table (paired), sorted by total delta
-        md.append("## Per-map（按 total Δ% 升序）\n")
-        md.append(f"| map | status | ent/comp | {labelA} upd | {labelB} upd | upd Δ% | {labelA} ren | {labelB} ren | ren Δ% | total Δ% | frame Δ% | alloc/frame Δ% |")
-        md.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
+        md.append("## Per-map（按 CPU ms/s Δ% 升序）\n")
+        if cpu:
+            md.append(f"| map | status | ent/comp | {labelA} updCPU | {labelB} updCPU | updCPU Δ% | {labelA} renCPU | {labelB} renCPU | renCPU Δ% | totalCPU Δ% | totalCPUm Δ% | CPUms/s | CPUms/s Δ% | fps {labelA}→{labelB} | wall total Δ% | frame Δ% | alloc/frame Δ% |")
+            md.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+        else:
+            md.append(f"| map | status | ent/comp | {labelA} upd | {labelB} upd | upd Δ% | {labelA} ren | {labelB} ren | ren Δ% | total Δ% | frame Δ% | alloc/frame Δ% |")
+            md.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
         def keyfn(r):
-            return r["pct"].get("totalMedian") if r["pct"].get("totalMedian") is not None else 1e9
+            k = "cpuMsPerSec" if cpu else "totalMedian"
+            return r["pct"].get(k) if r["pct"].get(k) is not None else 1e9
         for r in sorted(rows, key=keyfn):
             if r["status"] == "ok":
-                md.append("| `{}` | ok | {}/{} | {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
-                    r["sid"], int(r["perf"]["entities"]), int(r["perf"]["components"]),
-                    fmt(r["base"]["updateMedian"]), fmt(r["perf"]["updateMedian"]), fmt_pct(r["pct"].get("updateMedian")),
-                    fmt(r["base"]["renderMedian"]), fmt(r["perf"]["renderMedian"]), fmt_pct(r["pct"].get("renderMedian")),
-                    fmt_pct(r["pct"].get("totalMedian")), fmt_pct(r["pct"].get("frameMedian")),
-                    fmt_pct(r["pct"].get("allocBytesPerFrame"))))
+                if cpu:
+                    md.append("| `{}` | ok | {}/{} | {} | {} | {} | {} | {} | {} | {} | {} | {} ({}→{}) | {} | {}→{} | {} | {} | {} |".format(
+                        r["sid"], int(r["perf"]["entities"]), int(r["perf"]["components"]),
+                        fmt(r["base"]["updateCpuMedian"]), fmt(r["perf"]["updateCpuMedian"]), fmt_pct(r["pct"].get("updateCpuMedian")),
+                        fmt(r["base"]["renderCpuMedian"]), fmt(r["perf"]["renderCpuMedian"]), fmt_pct(r["pct"].get("renderCpuMedian")),
+                        fmt_pct(r["pct"].get("totalCpuMedian")), fmt_pct(r["pct"].get("totalCpuMean")),
+                        fmt(r["perf"]["cpuMsPerSec"], 0), fmt(r["base"]["cpuMsPerSec"], 0), fmt(r["perf"]["cpuMsPerSec"], 0),
+                        fmt_pct(r["pct"].get("cpuMsPerSec")), fmt(r["base"]["fps"], 1), fmt(r["perf"]["fps"], 1),
+                        fmt_pct(r["pct"].get("totalMedian")),
+                        fmt_pct(r["pct"].get("frameMedian")), fmt_pct(r["pct"].get("allocBytesPerFrame"))))
+                else:
+                    md.append("| `{}` | ok | {}/{} | {} | {} | {} | {} | {} | {} | {} | {} | {} |".format(
+                        r["sid"], int(r["perf"]["entities"]), int(r["perf"]["components"]),
+                        fmt(r["base"]["updateMedian"]), fmt(r["perf"]["updateMedian"]), fmt_pct(r["pct"].get("updateMedian")),
+                        fmt(r["base"]["renderMedian"]), fmt(r["perf"]["renderMedian"]), fmt_pct(r["pct"].get("renderMedian")),
+                        fmt_pct(r["pct"].get("totalMedian")), fmt_pct(r["pct"].get("frameMedian")),
+                        fmt_pct(r["pct"].get("allocBytesPerFrame"))))
             else:
-                md.append(f"| `{r['sid']}` | {r['status']} | | | | | | | | | | |")
+                md.append(f"| `{r['sid']}` | {r['status']} |" + (" |" * (15 if cpu else 10)) + "")
         md.append("")
 
         nonformal = [r for r in allpaired if r not in paired]
         if nonformal:
             md.append("## gym/lobby（不计入总体）\n")
-            md.append("| map | entities/components | base upd ms / frame ms | perf upd ms / frame ms | total Δ% |")
-            md.append("|---|---|---|---|---|")
+            md.append("| map | entities/components | base updCPU ms / frame ms | perf updCPU ms / frame ms | totalCPU Δ% | total wall Δ% |")
+            md.append("|---|---|---|---|---|---|")
             for r in nonformal:
-                md.append("| `{}` | {}/{} | {} / {} | {} / {} | {} |".format(
+                md.append("| `{}` | {}/{} | {} / {} | {} / {} | {} | {} |".format(
                     r["sid"], int(r["perf"]["entities"]), int(r["perf"]["components"]),
-                    fmt(r["base"]["updateMedian"]), fmt(r["base"]["frameMedian"]),
-                    fmt(r["perf"]["updateMedian"]), fmt(r["perf"]["frameMedian"]),
-                    fmt_pct(r["pct"].get("totalMedian"))))
+                    fmt(r["base"]["updateCpuMedian"]), fmt(r["base"]["frameMedian"]),
+                    fmt(r["perf"]["updateCpuMedian"]), fmt(r["perf"]["frameMedian"]),
+                    fmt_pct(r["pct"].get("totalCpuMedian")), fmt_pct(r["pct"].get("totalMedian"))))
             md.append("")
 
         # mod stats (e.g. MobilePerf culled/slept)

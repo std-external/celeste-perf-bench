@@ -23,7 +23,10 @@ fi
 
 CONFIG="$1"; OUT="$2"; NSHARDS="$3"; shift 3
 SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-GAME_BASE=${GAME_BASE:-/var/cache/orange-tmp/task285}
+GAME_BASE=${GAME_BASE:-${WORK_ROOT:-/Users/microblock/orange/work285}}
+if [ ! -d "$GAME_BASE" ]; then GAME_BASE=/var/cache/orange-tmp/task285; fi
+# benchmark processes live under game-bench*; match both roots in the cleanup/sanity checks
+BENCH_PROC_PATTERN=${BENCH_PROC_PATTERN:-/task285/game-bench|/work285/game-bench}
 MAX_PARALLEL=${MAX_PARALLEL:-$NSHARDS}
 [ "$MAX_PARALLEL" -gt 8 ] && MAX_PARALLEL=8
 [ "$MAX_PARALLEL" -lt 1 ] && MAX_PARALLEL=1
@@ -38,9 +41,9 @@ fi
 # Per-shard game directories: several Everest processes cannot share one game dir (boot renames
 # Resources/log.txt, writes Mods/Cache). Each shard therefore gets an APFS clone of the template
 # game dir at $GAME_BASE/<template>-shard<i>. Template is $GAME_DIR or auto-detected.
-TEMPLATE_GAME_DIR=${TEMPLATE_GAME_DIR:-}
+TEMPLATE_GAME_DIR=${TEMPLATE_GAME_DIR:-${GAME_DIR:-}}
 if [ -z "$TEMPLATE_GAME_DIR" ]; then
-  for cand in "$GAME_BASE/game-bench-sj" "$GAME_BASE/game-bench"; do
+  for cand in "$GAME_BASE/game-bench-sj" "$GAME_BASE/game-bench" "/var/cache/orange-tmp/task285/game-bench-sj"; do
     if [ -d "$cand/Celeste.app/Contents/Resources" ]; then TEMPLATE_GAME_DIR="$cand"; break; fi
   done
 fi
@@ -139,12 +142,13 @@ while [ "$batch_start" -lt "$NSHARDS" ]; do
     pids+=($!)
     echo "run_shards: shard $i maps [$start,$end) -> $part (pid $!)" >&2
   done
-  # sanity: exactly one game process per shard of this batch should be alive
+  # sanity: exactly one live game process per shard of this batch
   sleep 8
-  game_procs=$(ps -eo comm= | awk -v pat="/task285/game-bench" '$0 ~ /\/Resources\/Celeste$/ && $0 ~ pat' | wc -l | tr -d ' ')
+  game_procs=$(python3 "$SCRIPTS_DIR/bench_procs.py" --pattern "$GAME_BASE/game-bench" --count)
   expected=$((batch_end - batch_start))
   if [ "$game_procs" -ne "$expected" ]; then
     echo "run_shards: WARNING expected $expected game processes for this batch, found $game_procs" >&2
+    python3 "$SCRIPTS_DIR/bench_procs.py" --pattern "$GAME_BASE/game-bench" >&2 || true
   fi
   for pid in "${pids[@]}"; do
     wait "$pid"

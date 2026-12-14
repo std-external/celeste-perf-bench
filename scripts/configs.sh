@@ -61,10 +61,62 @@ apply_preset() {
       MOBILEPERF_DISABLEPARTICLERENDER=1
       MOBILEPERF_DISABLESNOWRENDER=1
       ;;
+    # ---- MobilePerf "phone preset" bundle (visual downgrades + tame Motion Smoothing), round 7+ ----
+    perf-phone)
+      EXTRA_MODS="MobilePerf"
+      MOBILEPERF_PHONEPRESET=1
+      ;;
     # ---- MobilePerf present but disabled (sanity: should match baseline) ----
     perf-off)
       EXTRA_MODS="MobilePerf"
       MOBILEPERF_ENABLED=0
+      ;;
+    # ---- MotionSmoothing (MS) scenarios: use GAME_DIR=$GAME_BASE/game-bench-sj-ms ----
+    ms-fancy120-baseline|ms-baseline)
+      EXTRA_MODS=""
+      ;;
+    ms-fancy120-perf|ms-perf)
+      EXTRA_MODS="MobilePerf"
+      ;;
+    ms-fancy120-perf-tame)
+      EXTRA_MODS="MobilePerf"
+      MOBILEPERF_TAMEMOTIONSMOOTHINGFANCY=1
+      MOBILEPERF_TAMEMOTIONSMOOTHINGFRAMERATE=1
+      ;;
+    ms-off-baseline)
+      # MS installed but disabled via modsettings-MotionSmoothing.celeste (Enabled: false)
+      EXTRA_MODS=""
+      MODSETTINGS_DIR="${MODSETTINGS_DIR:-/Users/microblock/orange/work285/ms-off-modsettings}"
+      ;;
+    ms-fast60-baseline)
+      # MS enabled, Fast (Unlock camera strategy) and FrameRate 60 via modsettings (what the tame switches aim for)
+      EXTRA_MODS=""
+      MODSETTINGS_DIR="${MODSETTINGS_DIR:-/Users/microblock/orange/work285/ms-fast60-modsettings}"
+      ;;
+    ms-fast120-baseline)
+      EXTRA_MODS=""
+      MODSETTINGS_DIR="${MODSETTINGS_DIR:-/Users/microblock/orange/work285/ms-fast120-modsettings}"
+      ;;
+    # ---- single visual-toggle ablations (MobilePerf on top of baseline) ----
+    abl-bloom)
+      EXTRA_MODS="MobilePerf"
+      MOBILEPERF_DISABLEBLOOM=1
+      ;;
+    abl-lighting)
+      EXTRA_MODS="MobilePerf"
+      MOBILEPERF_DISABLELIGHTING=1
+      ;;
+    abl-particles)
+      EXTRA_MODS="MobilePerf"
+      MOBILEPERF_DISABLEPARTICLERENDER=1
+      MOBILEPERF_DISABLESNOWRENDER=1
+      MOBILEPERF_SKIPVISUALUPDATES=1
+      ;;
+    abl-glitchdistort)
+      EXTRA_MODS="MobilePerf"
+      MOBILEPERF_DISABLEGLITCH=1
+      MOBILEPERF_DISABLEDISTORT=1
+      MOBILEPERF_DISABLEDISPLACEMENT=1
       ;;
     *)
       echo "run_config: unknown preset '$name' (see scripts/configs.sh)" >&2

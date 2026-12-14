@@ -13,7 +13,7 @@ if [ $# -lt 1 ]; then
   exit 2
 fi
 MAP="$1"; shift
-OUTDIR=${1:-/var/cache/orange-tmp/task285/bench-sj/throttle}; shift || true
+OUTDIR=${1:-/Users/microblock/orange/work285/bench-out/throttle}; shift || true
 SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 mkdir -p "$OUTDIR"
 rm -f "$OUTDIR/unthrottled.jsonl" "$OUTDIR/throttled.jsonl"

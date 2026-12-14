@@ -11,10 +11,11 @@
 #                  PERFBENCH_WARMUP=60 PERFBENCH_FRAMES=180 PERFBENCH_LEVELSET=StrawberryJam2021
 #
 # environment knobs for this script:
-#   GAME_DIR        game dir containing Celeste.app (default: game-bench-sj if present, else game-bench)
-#   GAME_BASE       base for the above (default /var/cache/orange-tmp/task285)
+#   GAME_DIR        game dir containing Celeste.app (default: $GAME_BASE/game-bench-sj, else game-bench)
+#   GAME_BASE       base for the above (default /Users/microblock/orange/work285; fallback /var/cache/orange-tmp/task285)
+#   WORK_ROOT       alias for GAME_BASE
 #   DOTNET_BIN      dotnet executable (default task150/dotnet8/dotnet)
-#   RUN_DIR         where the per-process HOME is created (default /var/cache/orange-tmp/task285/bench-runs)
+#   RUN_DIR         where the per-process HOME is created (default $GAME_BASE/bench-runs)
 #   TIMEOUT         seconds before the process is killed (default 1800)
 #   THROTTLE=1      apply `taskpolicy -b -p <pid>` after THROTTLE_DELAY seconds (default 2)
 #   MEM_LIMIT_MB    sets DOTNET_GCHeapHardLimit=<hex bytes> for the process
@@ -34,7 +35,8 @@ fi
 CONFIG="$1"; OUT="$2"; shift 2
 
 TASK150=/Users/microblock/orange/workspace/task150
-GAME_BASE=${GAME_BASE:-/var/cache/orange-tmp/task285}
+GAME_BASE=${GAME_BASE:-${WORK_ROOT:-/Users/microblock/orange/work285}}
+if [ ! -d "$GAME_BASE" ]; then GAME_BASE=/var/cache/orange-tmp/task285; fi
 SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUN_DIR=${RUN_DIR:-$GAME_BASE/bench-runs}
 DOTNET_BIN=${DOTNET_BIN:-$TASK150/dotnet8/dotnet}
@@ -43,7 +45,7 @@ THROTTLE=${THROTTLE:-0}
 THROTTLE_DELAY=${THROTTLE_DELAY:-2}
 
 if [ -z "${GAME_DIR:-}" ]; then
-  for cand in "$GAME_BASE/game-bench-sj" "$GAME_BASE/game-bench" "$GAME_BASE/game"; do
+  for cand in "$GAME_BASE/game-bench-sj" "$GAME_BASE/game-bench" "$GAME_BASE/game" "/var/cache/orange-tmp/task285/game-bench-sj"; do
     if [ -d "$cand/Celeste.app/Contents/Resources" ]; then GAME_DIR="$cand"; break; fi
   done
 fi
@@ -90,6 +92,7 @@ fi
 # EXTRA_MODS_SRC (default $GAME_BASE/bench-extra-mods) into Mods/; any staged mod NOT
 # listed is removed from Mods/. Without EXTRA_MODS, all staged mods are removed.
 EXTRA_MODS_SRC=${EXTRA_MODS_SRC:-$GAME_BASE/bench-extra-mods}
+[ -d "$EXTRA_MODS_SRC" ] || EXTRA_MODS_SRC=/var/cache/orange-tmp/task285/bench-extra-mods
 EXTRA_MODS_LIST=${EXTRA_MODS:-}
 if [ -d "$EXTRA_MODS_SRC" ]; then
   for d in "$EXTRA_MODS_SRC"/*; do
@@ -99,7 +102,11 @@ if [ -d "$EXTRA_MODS_SRC" ]; then
       *",$name,"*)
         rm -rf "$RES/Mods/$name"
         cp -R "$d" "$RES/Mods/$name"
-        echo "run_bench: staged mod $name" >&2
+        # compiled-mod cache (Mods/Cache/<Mod>.*) is keyed by DLL content; stale entries after a
+        # DLL swap can crash the game, so drop the staged mod's cache entries every time
+        rm -f "$RES/Mods/Cache/$name".* "$RES/Mods/Cache/$name"-* "$RES/Mods/Cache/$name"_* 2>/dev/null
+        rm -rf "$RES/Mods/Cache/$name" 2>/dev/null
+        echo "run_bench: staged mod $name (cleared Mods/Cache/$name.*)" >&2
         ;;
       *)
         if [ -d "$RES/Mods/$name" ]; then rm -rf "$RES/Mods/$name"; echo "run_bench: removed staged mod $name" >&2; fi
@@ -112,6 +119,14 @@ export HOME="$HOMEDIR"
 export DOTNET_ROOT="$TASK150/dotnet8"
 export DOTNET_ROOT_X64="$TASK150/dotnet8"
 export DYLD_LIBRARY_PATH="$RES/lib64-osx"
+# record the behaviour-relevant env of this run (mod staging, feature overrides, limits)
+if [ -z "${PERFBENCH_ENVNOTES:-}" ]; then
+  PERFBENCH_ENVNOTES="EXTRA_MODS=${EXTRA_MODS_LIST:-} THROTTLE=${THROTTLE:-0} MEM_LIMIT_MB=${MEM_LIMIT_MB:-}"
+  for kv in $(env | grep -E '^MOBILEPERF_' | sort); do PERFBENCH_ENVNOTES="$PERFBENCH_ENVNOTES $kv"; done
+fi
+export PERFBENCH_ENVNOTES
+printf '%s\n' "$PERFBENCH_ENVNOTES" > "$WORK/env.txt"
+
 export PERFBENCH=1
 export PERFBENCH_OUT="$OUT"
 export PERFBENCH_TAG="$CONFIG"
@@ -148,18 +163,27 @@ echo "run_bench: config=$CONFIG pid=$PID pgid=$PGID out=$OUT log=$LOGFILE home=$
 THROTTLE_LOG="$WORK/throttle.log"
 if [ "$THROTTLE" = "1" ]; then
   (
+    # taskpolicy -b must be applied to the process that actually runs the game. The dotnet host
+    # we launched re-execs the apphost (new pid) during boot, so (a) throttle the pgid and every
+    # process of this game dir now and again a few seconds later, (b) re-check after boot until
+    # the game process has been throttled at least once and nothing new appeared.
+    APPLY() {
+      local tag="$1"
+      local n=0
+      for p in $(python3 "$SCRIPTS_DIR/bench_procs.py" --game-dir "$GAME_DIR" 2>/dev/null | awk '{print $1}'); do
+        if kill -0 "$p" 2>/dev/null; then
+          { echo "[$tag $(date -u +%FT%TZ)] pid $p before"; taskpolicy -p "$p" 2>&1 | sed 's/^/    /'; taskpolicy -b -p "$p" 2>&1 | sed 's/^/    /'; taskpolicy -p "$p" 2>&1 | sed 's/^/    /'; } >> "$THROTTLE_LOG"
+          n=$((n+1))
+        fi
+      done
+      echo "[$tag] throttled $n process(es)" >> "$THROTTLE_LOG"
+    }
     sleep "$THROTTLE_DELAY"
-    # taskpolicy applies to the dotnet host and to every process in its group (the real game)
-    for p in "$PID" $(pgrep -g "$PGID" 2>/dev/null); do
-      if kill -0 "$p" 2>/dev/null; then
-        {
-          echo "pid $p before $(date -u +%FT%TZ)"
-          taskpolicy -p "$p" 2>&1 || true
-          taskpolicy -b -p "$p" 2>&1 || true
-          echo "pid $p after $(date -u +%FT%TZ)"
-          taskpolicy -p "$p" 2>&1 || true
-        } >> "$THROTTLE_LOG"
-      fi
+    APPLY initial
+    for k in 2 4 8 12 16; do
+      sleep $(( k == 2 ? 2 : 4 ))
+      if [ -z "$(python3 "$SCRIPTS_DIR/bench_procs.py" --game-dir "$GAME_DIR" 2>/dev/null)" ]; then break; fi
+      APPLY recheck$k
     done
     echo "throttle done $(date -u +%FT%TZ)" >> "$THROTTLE_LOG"
   ) &
@@ -180,21 +204,27 @@ while true; do
   sleep 1
 done
 
+# kill every process of THIS game dir (the dotnet host, the apphost child, and any re-exec'd
+# process all share the game dir; matching by path avoids touching other shards' processes)
+kill_game_dir() {
+  python3 "$SCRIPTS_DIR/bench_procs.py" --game-dir "$GAME_DIR" --kill --quiet >/dev/null 2>&1 || true
+  kill -KILL -- -"$PGID" 2>/dev/null || true
+  kill -KILL "$PID" 2>/dev/null || true
+}
+
 if [ "$STATUS" = "done" ]; then
   # the game normally exits by itself, but with the SJ mod set shutdown can hang (atexit/SDL);
-  # give it a short grace period, then kill the whole process group (host + game child)
+  # give it a short grace period, then kill every process of this game dir
   for i in $(seq 1 "${EXIT_GRACE:-4}"); do
     kill -0 "$PID" 2>/dev/null || break
     sleep 1
   done
-  kill -KILL -- -"$PGID" 2>/dev/null || true
-  kill -KILL "$PID" 2>/dev/null || true
+  kill_game_dir
 else
   kill -KILL -- -"$PGID" 2>/dev/null || true
   kill -TERM "$PID" 2>/dev/null || true
   sleep 1
-  kill -KILL -- -"$PGID" 2>/dev/null || true
-  kill -KILL "$PID" 2>/dev/null || true
+  kill_game_dir
   printf '{"type":"%s","tag":"%s","time":"%s","elapsedS":%d}\n' "$STATUS" "$CONFIG" "$(date -u +%FT%TZ)" "$ELAPSED" >> "$OUT"
 fi
 

@@ -10,18 +10,21 @@
 #                   -<N>m          -> MEM_LIMIT_MB=N (DOTNET_GCHeapHardLimit)
 #                 e.g. baseline-throttled, perf-512m; presets combine: baseline-256m-throttled
 #   KEY=VALUE...  extra env for the run (appended after the preset, so they win), e.g.
-#                   SHARDS=4 PERFBENCH_FRAMES=120 PERFBENCH_WARMUP=30
+#                   SHARDS=3 PERFBENCH_FRAMES=240 PERFBENCH_WARMUP=60
 #
 # env knobs:
-#   SHARDS (default 5)        parallel shard processes (keep <= 5: each game is multi-threaded + shares the GPU)
-#   GAME_DIR                  default $GAME_BASE/game-bench-sj if present
-#   PERFBENCH_FRAMES (120) PERFBENCH_WARMUP (30)
+#   SHARDS (default 3)        parallel shard processes (each shard has its own game dir + HOME)
+#   GAME_BASE (default /Users/microblock/orange/work285) · GAME_DIR (default $GAME_BASE/game-bench-sj)
+#   PERFBENCH_FRAMES (240) PERFBENCH_WARMUP (60)
 #   SKIP_SELECTORS            default "0-Gyms,0-Lobbies" -> the 116 formal SJ maps;
 #                             set to "" to include gyms/lobbies (128), or e.g. "0-Gyms"
 #   PERFBENCH_MAPS            optional explicit subset (skips the default skip)
 #   PERFBENCH_LEVELSET        default StrawberryJam2021
-#   ALLOW_CONCURRENT=1        skip the "other Celeste.dll running" guard
+#   ALLOW_CONCURRENT=1        skip the "other Celeste running" guard
 #   REFRESH_MAPLIST=1, TIMEOUT, MAX_PARALLEL, RUN_DIR, ...
+#
+# The preset's MOBILEPERF_* variables and EXTRA_MODS/THROTTLE/MEM_LIMIT_MB are exported to the
+# game processes, written to <out>.env.txt and embedded in each JSONL meta row ("modenv").
 set -u
 
 if [ $# -lt 2 ]; then
@@ -31,7 +34,8 @@ fi
 ROUND="$1"; NAME="$2"; shift 2
 
 SCRIPTS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-GAME_BASE=${GAME_BASE:-/var/cache/orange-tmp/task285}
+GAME_BASE=${GAME_BASE:-${WORK_ROOT:-/Users/microblock/orange/work285}}
+if [ ! -d "$GAME_BASE" ]; then GAME_BASE=/var/cache/orange-tmp/task285; fi
 BENCH_RESULTS=${BENCH_RESULTS:-/Users/microblock/orange/workspace/task285/bench-results}
 # shellcheck source=/dev/null
 . "$SCRIPTS_DIR/configs.sh"
@@ -54,20 +58,40 @@ while :; do
 done
 
 EXTRA_MODS=""
-if ! apply_preset "$BASE"; then exit 2; fi
+# PRESET_OVERRIDE=<preset> lets the output file be named differently from the preset (e.g. two
+# runs of `baseline` saved as noisecheck-baseline-a / noisecheck-baseline-b)
+if [ -n "${PRESET_OVERRIDE:-}" ]; then BASE="$PRESET_OVERRIDE"; fi
+# `set -a` makes every assignment inside apply_preset (MOBILEPERF_*=...) exported to the children
+# A name may carry a group prefix: <group>-<preset> (e.g. lobbies-baseline, gyms-perf) -- the
+# prefix only names the run; the remainder selects the preset.
+set -a
+_ok=0
+_cand="$BASE"
+while :; do
+  if apply_preset "$_cand"; then _ok=1; break; fi
+  case "$_cand" in
+    *-*) _cand="${_cand#*-}" ;;
+    *) break ;;
+  esac
+done
+if [ "$_ok" != "1" ]; then
+  set +a; echo "run_config: unknown preset '$NAME' (see scripts/configs.sh)" >&2; exit 2
+fi
+BASE="$_cand"
+set +a
 export EXTRA_MODS
 export THROTTLE
 [ -n "$MEM_LIMIT_MB" ] && export MEM_LIMIT_MB
 
 # defaults (overridable by KEY=VALUE args)
 : "${PERFBENCH_LEVELSET:=StrawberryJam2021}"
-: "${PERFBENCH_FRAMES:=120}"
-: "${PERFBENCH_WARMUP:=30}"
+: "${PERFBENCH_FRAMES:=240}"
+: "${PERFBENCH_WARMUP:=60}"
 if [ -z "${PERFBENCH_MAPS:-}" ]; then
   : "${SKIP_SELECTORS:=0-Gyms,0-Lobbies}"
   [ -n "$SKIP_SELECTORS" ] && PERFBENCH_SKIP="$SKIP_SELECTORS"
 fi
-SHARDS=${SHARDS:-5}
+SHARDS=${SHARDS:-3}
 
 # allow KEY=VALUE args to override everything above
 ARGS=("$@")
@@ -81,27 +105,46 @@ for kv in "${ARGS[@]}"; do
     THROTTLE=*) THROTTLE="${kv#THROTTLE=}"; export THROTTLE ;;
     MEM_LIMIT_MB=*) MEM_LIMIT_MB="${kv#MEM_LIMIT_MB=}"; export MEM_LIMIT_MB ;;
     EXTRA_MODS=*) EXTRA_MODS="${kv#EXTRA_MODS=}"; export EXTRA_MODS ;;
+    MOBILEPERF_*=*) export "${kv%%=*}=${kv#*=}" ;;
+    *=*) export "$kv" ;;
   esac
 done
 
-OUTDIR="$BENCH_RESULTS/$ROUND"
-mkdir -p "$OUTDIR"
-OUT="$OUTDIR/$NAME.jsonl"
-rm -f "$OUT" "${OUT%.jsonl}.part"*.jsonl "${OUT%.jsonl}.part"*.log
-
-if [ "${ALLOW_CONCURRENT:-0}" != "1" ]; then
-  others=$(pgrep -f "Celeste.dll" | grep -v "^$$\$" || true)
-  if [ -n "$others" ]; then
-    echo "run_config: WARNING other Celeste.dll processes are running: $(echo $others | tr '\n' ' ')" >&2
-    echo "run_config: (set ALLOW_CONCURRENT=1 to silence; results may be noisy)" >&2
-  fi
+# hung shards are killed after TIMEOUT s; throttled runs are much slower, so allow more time
+if [ -z "${TIMEOUT:-}" ]; then
+  if [ "$THROTTLE" = "1" ]; then TIMEOUT=1800; else TIMEOUT=400; fi
 fi
+export TIMEOUT
 
 export PERFBENCH_LEVELSET PERFBENCH_FRAMES PERFBENCH_WARMUP
 [ -n "${PERFBENCH_SKIP:-}" ] && export PERFBENCH_SKIP
 [ -n "${PERFBENCH_MAPS:-}" ] && export PERFBENCH_MAPS
 
-echo "run_config: round=$ROUND name=$NAME preset=$BASE EXTRA_MODS='$EXTRA_MODS' THROTTLE=$THROTTLE MEM_LIMIT_MB='$MEM_LIMIT_MB' shards=$SHARDS frames=$PERFBENCH_FRAMES warmup=$PERFBENCH_WARMUP skip='${PERFBENCH_SKIP:-}' maps='${PERFBENCH_MAPS:-}'" >&2
+# snapshot of everything that changes game behaviour, embedded in meta.modenv and <out>.env.txt
+ENVNOTES="EXTRA_MODS=${EXTRA_MODS} THROTTLE=${THROTTLE} MEM_LIMIT_MB=${MEM_LIMIT_MB}"
+for kv in $(env | grep -E '^MOBILEPERF_' | sort); do
+  ENVNOTES="$ENVNOTES $kv"
+done
+export PERFBENCH_ENVNOTES="$ENVNOTES"
+
+OUTDIR="$BENCH_RESULTS/$ROUND"
+mkdir -p "$OUTDIR"
+OUT="$OUTDIR/$NAME.jsonl"
+rm -f "$OUT" "${OUT%.jsonl}.part"*.jsonl "${OUT%.jsonl}.part"*.log
+printf '%s\n' "$ENVNOTES" > "${OUT%.jsonl}.env.txt"
+
+if [ "${ALLOW_CONCURRENT:-0}" != "1" ]; then
+  others=$(python3 "$SCRIPTS_DIR/bench_procs.py" --pattern "" --count)
+  bench_others=$(python3 "$SCRIPTS_DIR/bench_procs.py" --pattern "$GAME_BASE/game-bench" --count)
+  if [ "$others" != "0" ] || [ "$bench_others" != "0" ]; then
+    echo "run_config: WARNING $others Celeste game process(es) running ($bench_others of them our own bench copies):" >&2
+    python3 "$SCRIPTS_DIR/bench_procs.py" --pattern "" >&2 || true
+    echo "run_config: (set ALLOW_CONCURRENT=1 to silence)" >&2
+  fi
+fi
+
+echo "run_config: round=$ROUND name=$NAME preset=$BASE shards=$SHARDS frames=$PERFBENCH_FRAMES warmup=$PERFBENCH_WARMUP skip='${PERFBENCH_SKIP:-}' maps='${PERFBENCH_MAPS:-}'" >&2
+echo "run_config: env: $ENVNOTES" >&2
 
 "$SCRIPTS_DIR/run_shards.sh" "$NAME" "$OUT" "$SHARDS" "$@"
 rc=$?

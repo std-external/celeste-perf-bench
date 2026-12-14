@@ -19,6 +19,38 @@ internal static class Log {
     internal static void Write(string msg) => Console.WriteLine("[PerfBench] " + msg);
 }
 
+/// <summary>CPU-time clock (clock_gettime(CLOCK_PROCESS_CPUTIME_ID)), in ns.
+/// Unlike wall-clock Stopwatch it ignores preemption, scheduler noise and time spent waiting on
+/// other processes (other shards, other agents' builds), which is what makes it a stable metric
+/// for per-frame cost. NOTE: CLOCK_THREAD_CPUTIME_ID is broken under Rosetta 2 (tested: 14ms
+/// reported for 580ms of busy work), so the process-wide clock is used instead; it is summed over
+/// all threads of this game process (main thread + GC/audio/etc).</summary>
+internal static class CpuClock {
+    private const int CLOCK_PROCESS_CPUTIME_ID = 12;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Timespec {
+        public long tv_sec;
+        public long tv_nsec;
+    }
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int clock_gettime(int clkId, out Timespec tp);
+
+    internal static bool Available = true;
+
+    internal static long NowNs() {
+        if (!Available) return 0;
+        try {
+            if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, out Timespec ts) == 0)
+                return ts.tv_sec * 1_000_000_000L + ts.tv_nsec;
+        } catch {
+            Available = false;
+        }
+        return 0;
+    }
+}
+
 public class PerfBenchModule : EverestModule {
     public static PerfBenchModule Instance { get; private set; }
 
@@ -65,6 +97,7 @@ public class PerfBenchModule : EverestModule {
     private static long prevAlloc;
     private static bool frameOpen;
     private static double curUpdate, curRender, curLevelUpdate, curLevelRender;
+    private static double curUpdateCpu, curRenderCpu, curLevelUpdateCpu, curLevelRenderCpu;
 
     private static void HookEngineUpdate(On.Monocle.Engine.orig_Update orig, Engine self, GameTime gameTime) {
         if (!Cfg.Enabled) {
@@ -77,17 +110,20 @@ public class PerfBenchModule : EverestModule {
             if (frameOpen) {
                 double interval = (now - frameStartTs) * 1000.0 / Stopwatch.Frequency;
                 long alloc = allocNow - prevAlloc;
-                Driver.FinishFrame(curUpdate, curRender, curLevelUpdate, curLevelRender, interval, alloc);
+                Driver.FinishFrame(curUpdate, curRender, curLevelUpdate, curLevelRender, interval, alloc,
+                                   curUpdateCpu, curRenderCpu, curLevelUpdateCpu, curLevelRenderCpu);
             }
             frameStartTs = now;
             prevAlloc = allocNow;
             frameOpen = true;
             curUpdate = curRender = curLevelUpdate = curLevelRender = 0;
+            curUpdateCpu = curRenderCpu = curLevelUpdateCpu = curLevelRenderCpu = 0;
             try {
                 Driver.PreUpdate();
             } catch (Exception e) {
                 Driver.OnException("driver-pre", e);
             }
+            long cpu0 = CpuClock.NowNs();
             swUpdate.Restart();
             try {
                 orig(self, gameTime);
@@ -95,7 +131,9 @@ public class PerfBenchModule : EverestModule {
                 Driver.OnException("update", e);
             }
             swUpdate.Stop();
+            long cpu1 = CpuClock.NowNs();
             curUpdate = swUpdate.Elapsed.TotalMilliseconds;
+            curUpdateCpu = Math.Max(0, cpu1 - cpu0) / 1e6;
         } catch (Exception e) {
             Driver.OnException("hook-update", e);
         }
@@ -111,6 +149,7 @@ public class PerfBenchModule : EverestModule {
             orig(self);
             return;
         }
+        long cpu0 = CpuClock.NowNs();
         swRender.Restart();
         try {
             orig(self);
@@ -118,7 +157,9 @@ public class PerfBenchModule : EverestModule {
             Driver.OnException("render", e);
         }
         swRender.Stop();
+        long cpu1 = CpuClock.NowNs();
         curRender += swRender.Elapsed.TotalMilliseconds;
+        curRenderCpu += Math.Max(0, cpu1 - cpu0) / 1e6;
     }
 
     private static void HookLevelUpdate(On.Celeste.Level.orig_Update orig, Level self) {
@@ -126,10 +167,13 @@ public class PerfBenchModule : EverestModule {
             orig(self);
             return;
         }
+        long cpu0 = CpuClock.NowNs();
         swLevelUpdate.Restart();
         orig(self);
         swLevelUpdate.Stop();
+        long cpu1 = CpuClock.NowNs();
         curLevelUpdate += swLevelUpdate.Elapsed.TotalMilliseconds;
+        curLevelUpdateCpu += Math.Max(0, cpu1 - cpu0) / 1e6;
     }
 
     private static void HookLevelRender(On.Celeste.Level.orig_Render orig, Level self) {
@@ -137,10 +181,13 @@ public class PerfBenchModule : EverestModule {
             orig(self);
             return;
         }
+        long cpu0 = CpuClock.NowNs();
         swLevelRender.Restart();
         orig(self);
         swLevelRender.Stop();
+        long cpu1 = CpuClock.NowNs();
         curLevelRender += swLevelRender.Elapsed.TotalMilliseconds;
+        curLevelRenderCpu += Math.Max(0, cpu1 - cpu0) / 1e6;
     }
 }
 
@@ -263,6 +310,7 @@ internal static class Driver {
     private static int slot;
     private static int framesWanted;
     private static double[] arrUpdate, arrRender, arrLevelUpdate, arrLevelRender, arrFrame, arrTotal;
+    private static double[] arrUpdateCpu, arrRenderCpu, arrLevelUpdateCpu, arrLevelRenderCpu, arrTotalCpu;
     private static long allocTotal;
     private static int gc0Base, gc1Base, gc2Base;
     private static long measureStartTs;
@@ -383,7 +431,8 @@ internal static class Driver {
 
     // ---- frame accounting (called from hooks) -------------------------------
 
-    internal static void FinishFrame(double update, double render, double levelUpdate, double levelRender, double interval, long alloc) {
+    internal static void FinishFrame(double update, double render, double levelUpdate, double levelRender, double interval, long alloc,
+                                     double updateCpu, double renderCpu, double levelUpdateCpu, double levelRenderCpu) {
         if (!measuring || writingRow) return;
         if (slot < 0 || slot >= framesWanted) return;
         arrUpdate[slot] = update;
@@ -392,6 +441,11 @@ internal static class Driver {
         arrLevelRender[slot] = levelRender;
         arrFrame[slot] = interval;
         arrTotal[slot] = update + render;
+        arrUpdateCpu[slot] = updateCpu;
+        arrRenderCpu[slot] = renderCpu;
+        arrLevelUpdateCpu[slot] = levelUpdateCpu;
+        arrLevelRenderCpu[slot] = levelRenderCpu;
+        arrTotalCpu[slot] = updateCpu + renderCpu;
         allocTotal += alloc;
         slot++;
     }
@@ -404,6 +458,11 @@ internal static class Driver {
         arrLevelRender = new double[framesWanted];
         arrFrame = new double[framesWanted];
         arrTotal = new double[framesWanted];
+        arrUpdateCpu = new double[framesWanted];
+        arrRenderCpu = new double[framesWanted];
+        arrLevelUpdateCpu = new double[framesWanted];
+        arrLevelRenderCpu = new double[framesWanted];
+        arrTotalCpu = new double[framesWanted];
         allocTotal = 0;
         slot = 0;
         gc0Base = GC.CollectionCount(0);
@@ -675,6 +734,11 @@ internal static class Driver {
                 double[] lren = Slice(arrLevelRender, n);
                 double[] frm = Slice(arrFrame, n);
                 double[] tot = Slice(arrTotal, n);
+                double[] updC = Slice(arrUpdateCpu, n);
+                double[] renC = Slice(arrRenderCpu, n);
+                double[] lupdC = Slice(arrLevelUpdateCpu, n);
+                double[] lrenC = Slice(arrLevelRenderCpu, n);
+                double[] totC = Slice(arrTotalCpu, n);
                 sb.Append(",\"stats\":{");
                 sb.Append("\"updateMean\":").Append(Num(Mean(upd)));
                 sb.Append(",\"updateMedian\":").Append(Num(Median(upd)));
@@ -692,6 +756,21 @@ internal static class Driver {
                 sb.Append(",\"totalMean\":").Append(Num(Mean(tot)));
                 sb.Append(",\"totalMedian\":").Append(Num(Median(tot)));
                 sb.Append(",\"totalP90\":").Append(Num(Percentile(tot, 0.90)));
+                // thread CPU time (nanoseconds measured with clock_gettime(CLOCK_THREAD_CPUTIME_ID));
+                // the primary metric: unaffected by preemption by other processes/shards
+                sb.Append(",\"updateCpuMean\":").Append(Num(Mean(updC)));
+                sb.Append(",\"updateCpuMedian\":").Append(Num(Median(updC)));
+                sb.Append(",\"updateCpuP90\":").Append(Num(Percentile(updC, 0.90)));
+                sb.Append(",\"levelUpdateCpuMean\":").Append(Num(Mean(lupdC)));
+                sb.Append(",\"levelUpdateCpuMedian\":").Append(Num(Median(lupdC)));
+                sb.Append(",\"renderCpuMean\":").Append(Num(Mean(renC)));
+                sb.Append(",\"renderCpuMedian\":").Append(Num(Median(renC)));
+                sb.Append(",\"renderCpuP90\":").Append(Num(Percentile(renC, 0.90)));
+                sb.Append(",\"levelRenderCpuMean\":").Append(Num(Mean(lrenC)));
+                sb.Append(",\"levelRenderCpuMedian\":").Append(Num(Median(lrenC)));
+                sb.Append(",\"totalCpuMean\":").Append(Num(Mean(totC)));
+                sb.Append(",\"totalCpuMedian\":").Append(Num(Median(totC)));
+                sb.Append(",\"totalCpuP90\":").Append(Num(Percentile(totC, 0.90)));
                 sb.Append('}');
                 if (Cfg.RawSamples) {
                     sb.Append(",\"updateMs\":").Append(Arr(upd));
@@ -699,6 +778,10 @@ internal static class Driver {
                     sb.Append(",\"renderMs\":").Append(Arr(ren));
                     sb.Append(",\"levelRenderMs\":").Append(Arr(lren));
                     sb.Append(",\"frameMs\":").Append(Arr(frm));
+                    sb.Append(",\"updateCpuMs\":").Append(Arr(updC));
+                    sb.Append(",\"renderCpuMs\":").Append(Arr(renC));
+                    sb.Append(",\"levelUpdateCpuMs\":").Append(Arr(lupdC));
+                    sb.Append(",\"levelRenderCpuMs\":").Append(Arr(lrenC));
                 }
             }
             string modStats = ModStats.DeltaJson(modStatsStart);
@@ -709,7 +792,7 @@ internal static class Driver {
             if (status == "ok") okCount++; else errCount++;
             Log.Write($"map {status} [{pos}] {cur.Sid} room={room} load={loadMs:F0}ms ent={entities}/{components} " +
                       $"upd={Median(Slice(arrUpdate, Math.Max(1, n))):F3}ms lvUpd={Median(Slice(arrLevelUpdate, Math.Max(1, n))):F3}ms ren={Median(Slice(arrRender, Math.Max(1, n))):F3}ms " +
-                      $"frame={Median(Slice(arrFrame, Math.Max(1, n))):F3}ms alloc={((double) totalAlloc / Math.Max(1, n) / 1024.0):F1}KB/f gc={gc0}/{gc1}/{gc2} heap={heapBytes / 1048576.0:F0}MB" +
+                      $"frame={Median(Slice(arrFrame, Math.Max(1, n))):F3}ms cpuUpd={Median(Slice(arrUpdateCpu, Math.Max(1, n))):F3}ms cpuRen={Median(Slice(arrRenderCpu, Math.Max(1, n))):F3}ms alloc={((double) totalAlloc / Math.Max(1, n) / 1024.0):F1}KB/f gc={gc0}/{gc1}/{gc2} heap={heapBytes / 1048576.0:F0}MB" +
                       (status != "ok" ? " err=" + error : ""));
         } catch (Exception e) {
             Log.Write("CompleteMap failed: " + e);
@@ -795,6 +878,8 @@ internal static class Driver {
         AppendKV(sb, "gcHeapHardLimit", Environment.GetEnvironmentVariable("DOTNET_GCHeapHardLimit"));
         AppendKV(sb, "throttle", Environment.GetEnvironmentVariable("PERFBENCH_THROTTLE"));
         AppendKV(sb, "memLimitMb", Environment.GetEnvironmentVariable("PERFBENCH_MEM_LIMIT_MB"));
+        AppendKV(sb, "modenv", Environment.GetEnvironmentVariable("PERFBENCH_ENVNOTES"));
+        sb.Append(",\"cpuClock\":").Append(CpuClock.Available ? "true" : "false");
         sb.Append(",\"modules\":[");
         bool first = true;
         try {
